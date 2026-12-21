@@ -4,7 +4,9 @@
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { stat, readFile, appendFile, mkdir } from 'node:fs/promises';
-import { extname, join, normalize, dirname } from 'node:path';
+import { isIP } from 'node:net';
+import { extname, join, normalize, dirname, resolve as resolvePath, sep } from 'node:path';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { checkSpam } from './spam.mjs';
 
@@ -28,26 +30,201 @@ const TYPES = {
   '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml',
 };
 
-const SECURITY_HEADERS = {
+export const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'X-Frame-Options': 'SAMEORIGIN',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: https:",
+    "font-src 'self' data:",
+    "media-src 'self' blob:",
+    "connect-src 'self'",
+    "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://w.soundcloud.com",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+  ].join('; '),
 };
 
-async function resolveFile(urlPath) {
+function normalizeIp(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (s.toLowerCase().startsWith('::ffff:')) {
+    const v4 = s.slice(7);
+    if (isIP(v4) === 4) s = v4;
+  }
+  return s;
+}
+
+export function isPrivateIp(rawIp) {
+  const ip = normalizeIp(rawIp);
+  const ver = isIP(ip);
+  if (ver === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      a === 0
+    );
+  }
+  if (ver === 6) {
+    const lower = ip.toLowerCase();
+    return (
+      lower === '::1' ||
+      lower === '::' ||
+      /^0+:0+:0+:0+:0+:0+:0+:0*1$/.test(lower) ||
+      /^f[cd][0-9a-f]{2}:/.test(lower) ||
+      /^fe[89ab][0-9a-f]:/.test(lower)
+    );
+  }
+  return false;
+}
+
+// Only trust forwarded headers when the direct socket peer is a private/loopback
+// proxy (unless TRUST_PROXY=none|false|0). CF-Connecting-IP is only trusted when
+// TRUST_PROXY=cloudflare. For X-Forwarded-For, take the right-most untrusted IP
+// so spoofed leftmost entries cannot forge the client address.
+export function getClientIp(req, trustProxy = process.env.TRUST_PROXY || '') {
+  const mode = String(trustProxy).trim().toLowerCase();
+  const remote = normalizeIp(req?.socket?.remoteAddress || '');
+  if (mode === 'none' || mode === 'false' || mode === '0') {
+    return remote;
+  }
+  if (!isPrivateIp(remote)) {
+    return remote;
+  }
+  if (mode === 'cloudflare') {
+    const cf = normalizeIp(String(req.headers?.['cf-connecting-ip'] || ''));
+    if (isIP(cf)) return cf;
+  }
+  const xff = req.headers?.['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const hops = xff.split(',').map(s => normalizeIp(s));
+    for (let i = hops.length - 1; i >= 0; i--) {
+      const hop = hops[i];
+      if (!isIP(hop)) return remote;
+      if (!isPrivateIp(hop)) return hop;
+    }
+  }
+  return remote;
+}
+
+export function createRateLimiter({
+  windowMs = 10 * 60_000,
+  maxRequests = 5,
+  maxKeys = 10_000,
+  now = Date.now,
+} = {}) {
+  const recent = new Map(); // ip -> [timestamps], bounded LRU
+
+  function sweep(t = now()) {
+    for (const [key, list] of recent) {
+      if (list.length === 0 || t - list[list.length - 1] >= windowMs) {
+        recent.delete(key);
+      }
+    }
+  }
+
+  function isRateLimited(ip) {
+    const t = now();
+    const existing = recent.get(ip);
+    const list = existing ? existing.filter(ts => t - ts < windowMs) : [];
+    if (list.length >= maxRequests) {
+      recent.delete(ip);
+      recent.set(ip, list);
+      return true;
+    }
+    list.push(t);
+    if (recent.has(ip)) {
+      recent.delete(ip);
+    } else if (recent.size >= maxKeys) {
+      sweep(t);
+      while (recent.size >= maxKeys) {
+        const oldest = recent.keys().next().value;
+        if (oldest === undefined) break;
+        recent.delete(oldest);
+      }
+    }
+    recent.set(ip, list);
+    return false;
+  }
+
+  return {
+    isRateLimited,
+    sweep,
+    get size() { return recent.size; },
+    entries: recent,
+  };
+}
+
+async function resolveFile(publicDir, urlPath) {
   let p;
   try { p = decodeURIComponent(urlPath); } catch { return null; }
   p = normalize(p).replace(/^(\.\.[/\\])+/, '');
-  let file = join(PUBLIC, p);
-  if (!file.startsWith(PUBLIC)) return null;
+  let file = join(publicDir, p);
+  if (file !== publicDir && !file.startsWith(publicDir + sep)) return null;
   try {
     let s = await stat(file);
-    if (s.isDirectory()) { file = join(file, 'index.html'); s = await stat(file); }
+    if (s.isDirectory()) {
+      if (!urlPath.endsWith('/')) return null;
+      file = join(file, 'index.html');
+      s = await stat(file);
+    }
+    if (!s.isFile()) return null;
     return { file, size: s.size, mtime: s.mtime };
   } catch { return null; }
 }
 
-function sendFile(req, res, { file, size, mtime }, status = 200) {
+function streamFile(req, res, file, status, responseHeaders, streamOpts, createStream) {
+  const stream = createStream(file, streamOpts);
+  let handled = false;
+
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  res.once('close', cleanup);
+  req.once('aborted', cleanup);
+
+  const onError = err => {
+    if (handled) return;
+    handled = true;
+    cleanup();
+    if (!err || err.code === 'ERR_STREAM_PREMATURE_CLOSE') return;
+    console.error('stream error:', err.message);
+    try {
+      if (!res.headersSent && !res.destroyed) {
+        const code = err.code === 'ENOENT' ? 404 : 500;
+        res.writeHead(code, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(code === 404 ? 'Not Found' : 'Internal Server Error');
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    } catch {
+      res.destroy();
+    }
+  };
+
+  stream.once('error', onError);
+  stream.once('open', () => {
+    if (handled || res.destroyed || res.writableEnded) {
+      cleanup();
+      return;
+    }
+    stream.off('error', onError);
+    res.writeHead(status, responseHeaders);
+    pipeline(stream, res, onError);
+  });
+}
+
+function sendFile(req, res, { file, size, mtime }, status = 200, createStream = createReadStream) {
   const type = TYPES[extname(file).toLowerCase()] || 'application/octet-stream';
   const headers = {
     ...SECURITY_HEADERS,
@@ -70,13 +247,13 @@ function sendFile(req, res, { file, size, mtime }, status = 200) {
       res.writeHead(416, { ...headers, 'Content-Range': `bytes */${size}` }); return res.end();
     }
     end = Math.min(end, size - 1);
-    res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 });
-    if (req.method === 'HEAD') return res.end();
-    return createReadStream(file, { start, end }).pipe(res);
+    const rangeHeaders = { ...headers, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 };
+    if (req.method === 'HEAD') { res.writeHead(206, rangeHeaders); return res.end(); }
+    return streamFile(req, res, file, 206, rangeHeaders, { start, end }, createStream);
   }
-  res.writeHead(status, { ...headers, 'Content-Length': size });
-  if (req.method === 'HEAD') return res.end();
-  createReadStream(file).pipe(res);
+  const fullHeaders = { ...headers, 'Content-Length': size };
+  if (req.method === 'HEAD') { res.writeHead(status, fullHeaders); return res.end(); }
+  return streamFile(req, res, file, status, fullHeaders, undefined, createStream);
 }
 
 function json(res, status, body) {
@@ -84,121 +261,167 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-const recent = new Map(); // ip -> [timestamps], crude rate limit
-function rateLimited(ip) {
-  const now = Date.now();
-  const list = (recent.get(ip) || []).filter(t => now - t < 10 * 60_000);
-  list.push(now);
-  recent.set(ip, list);
-  return list.length > 5;
-}
-
 const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-async function sendEmail(fields, replyTo, brief) {
-  if (!RESEND_API_KEY || !CONTACT_TO || !CONTACT_FROM) return false;
-  const text = (brief ? brief.checklist + '\n\n' : '') + fields.map(f => `${f.label}:\n${f.value}`).join('\n\n');
-  const htmlBody = (brief ? `<pre>${escapeHtml(brief.checklist)}</pre>` : '') + fields.map(f => `<p><strong>${escapeHtml(f.label)}</strong><br>${escapeHtml(f.value).replace(/\n/g, '<br>')}</p>`).join('');
-  const r = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: CONTACT_FROM, to: CONTACT_TO.split(',').map(s => s.trim()),
-      subject: brief?.subject || 'New feedback received from your website',
-      text, html: htmlBody, ...(replyTo ? { reply_to: replyTo } : {}),
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!r.ok) throw new Error(`Resend ${r.status}: ${await r.text()}`);
-  return true;
-}
-
-// Matches what Jetpack's form script expects from admin-ajax.php.
-async function handleContact(req, res) {
-  const ip = (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-  const fail = (error, status = 400) => json(res, status, { success: false, data: { error } });
-  if (rateLimited(ip)) return fail('Too many messages. Please try again later.', 429);
-
-  const ctype = req.headers['content-type'] || '';
-  let form;
-  try {
-    const body = await new Promise((resolve, reject) => {
-      const chunks = []; let n = 0;
-      req.on('data', c => { n += c.length; if (n > 1_000_000) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
-      req.on('end', () => resolve(Buffer.concat(chunks)));
-      req.on('error', reject);
+export function createAppServer({
+  publicDir = PUBLIC,
+  dataDir = DATA_DIR,
+  forms = FORMS,
+  resendApiKey = RESEND_API_KEY,
+  contactTo = CONTACT_TO,
+  contactFrom = CONTACT_FROM,
+  trustProxy = process.env.TRUST_PROXY || '',
+  rateLimiter = createRateLimiter(),
+  checkSpamImpl = checkSpam,
+  fetchImpl = fetch,
+  createReadStreamImpl = createReadStream,
+  sweepIntervalMs = 60_000,
+} = {}) {
+  async function sendEmail(fields, replyTo, brief) {
+    const to = contactTo.split(',').map(s => s.trim()).filter(Boolean);
+    if (!resendApiKey || !to.length || !contactFrom) return false;
+    const text = (brief ? brief.checklist + '\n\n' : '') + fields.map(f => `${f.label}:\n${f.value}`).join('\n\n');
+    const htmlBody = (brief ? `<pre>${escapeHtml(brief.checklist)}</pre>` : '') + fields.map(f => `<p><strong>${escapeHtml(f.label)}</strong><br>${escapeHtml(f.value).replace(/\n/g, '<br>')}</p>`).join('');
+    const r = await fetchImpl('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${resendApiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: contactFrom, to,
+        subject: brief?.subject || 'New feedback received from your website',
+        text, html: htmlBody, ...(replyTo ? { reply_to: replyTo } : {}),
+      }),
+      signal: AbortSignal.timeout(15_000),
     });
-    form = await new Request('http://x/', { method: 'POST', headers: { 'content-type': ctype }, body }).formData();
-  } catch { return fail('Please fill out the form correctly.'); }
+    if (!r.ok) throw new Error(`Resend ${r.status}: ${await r.text()}`);
+    return true;
+  }
 
-  const spec = FORMS[form.get('contact-form-hash')] || Object.values(FORMS)[0];
-  if (!spec) return fail('Please fill out the form correctly.');
-  // Akismet's honeypot textarea: humans never see it.
-  if ((form.get('ak_hp_textarea') || '').toString().trim()) return json(res, 200, { success: true, data: [] });
+  // Matches what Jetpack's form script expects from admin-ajax.php.
+  async function handleContact(req, res) {
+    const ip = getClientIp(req, trustProxy);
+    const fail = (error, status = 400) => json(res, status, { success: false, data: { error } });
+    if (rateLimiter.isRateLimited(ip)) return fail('Too many messages. Please try again later.', 429);
 
-  const fields = [];
-  let replyTo = '';
-  for (const [name, f] of Object.entries(spec)) {
-    const value = (form.get(name) || '').toString().trim().slice(0, 10_000);
-    if (f.required && !value) return fail('This field is required.');
-    if (f.type === 'email' && value) {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return fail('Please enter a valid email address');
-      replyTo = value;
+    const ctype = req.headers['content-type'] || '';
+    let form;
+    try {
+      const body = await new Promise((resolveBody, reject) => {
+        const chunks = []; let n = 0;
+        req.on('data', c => { n += c.length; if (n > 1_000_000) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
+        req.on('end', () => resolveBody(Buffer.concat(chunks)));
+        req.on('error', reject);
+      });
+      form = await new Request('http://x/', { method: 'POST', headers: { 'content-type': ctype }, body }).formData();
+    } catch { return fail('Please fill out the form correctly.'); }
+
+    const hash = form.get('contact-form-hash');
+    const spec = (typeof hash === 'string' && Object.hasOwn(forms, hash)) ? forms[hash] : Object.values(forms)[0];
+    if (!spec) return fail('Please fill out the form correctly.');
+    // Akismet's honeypot textarea: humans never see it.
+    const hp = form.get('ak_hp_textarea');
+    if (typeof hp === 'string' && hp.trim()) return json(res, 200, { success: true, data: [] });
+
+    const fields = [];
+    let replyTo = '';
+    for (const [name, f] of Object.entries(spec)) {
+      const raw = form.get(name);
+      if (raw !== null && typeof raw !== 'string') return fail('Please fill out the form correctly.');
+      const maxLen = f.type === 'textarea' ? 10_000 : f.type === 'email' ? 254 : 200;
+      const trimmed = (raw || '').trim();
+      if (f.type === 'email' && trimmed.length > maxLen) return fail('Please enter a valid email address');
+      const value = trimmed.slice(0, maxLen);
+      if (f.required && !value) return fail('This field is required.');
+      if (f.type === 'email' && value) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return fail('Please enter a valid email address');
+        replyTo = value;
+      }
+      fields.push({ label: f.label, value, type: f.type });
     }
-    fields.push({ label: f.label, value, type: f.type });
+    if (fields.every(f => !f.value)) return fail('The form you are trying to submit is empty.');
+
+    const verdict = await checkSpamImpl(fields);
+    const record = { at: new Date().toISOString(), ip, fields: Object.fromEntries(fields.map(f => [f.label, f.value])), ...(verdict ? { spam: verdict } : {}) }; // verdict.brief holds the session brief check
+    let saved = false;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      await appendFile(join(dataDir, 'submissions.jsonl'), JSON.stringify(record) + '\n');
+      saved = true;
+    } catch (e) { console.error('could not save submission', e.message); }
+
+    // Spam is kept in submissions.jsonl but not emailed (if it couldn't be
+    // saved, it is emailed so nothing is lost). The sender sees the same
+    // thank-you either way, so spammers learn nothing.
+    if (verdict?.spam && saved) {
+      console.log('spam not emailed', JSON.stringify(record));
+      return json(res, 200, { success: true, data: fields });
+    }
+
+    let emailed = false;
+    try { emailed = await sendEmail(fields, replyTo, verdict?.brief); } catch (e) { console.error(e.message); }
+    if (!emailed) console.log('contact submission', JSON.stringify(record));
+    if (!saved && !emailed) return fail('Connection issue while submitting the form. Check that you are connected to the Internet and try again.', 500);
+
+    json(res, 200, { success: true, data: fields });
   }
-  if (fields.every(f => !f.value)) return fail('The form you are trying to submit is empty.');
 
-  const verdict = await checkSpam(fields);
-  const record = { at: new Date().toISOString(), ip, fields: Object.fromEntries(fields.map(f => [f.label, f.value])), ...(verdict ? { spam: verdict } : {}) }; // verdict.brief holds the session brief check
-  let saved = false;
-  try {
-    await mkdir(DATA_DIR, { recursive: true });
-    await appendFile(join(DATA_DIR, 'submissions.jsonl'), JSON.stringify(record) + '\n');
-    saved = true;
-  } catch (e) { console.error('could not save submission', e.message); }
+  const server = createServer(async (req, res) => {
+    try {
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://localhost');
+      } catch {
+        res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Bad Request');
+      }
+      if (url.pathname === '/wp-admin/admin-ajax.php') {
+        if (req.method === 'POST' && url.searchParams.get('action') === 'grunion-contact-form') return await handleContact(req, res);
+        return json(res, 400, { success: false });
+      }
+      if (url.pathname === '/healthz') return json(res, 200, { ok: true });
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { ...SECURITY_HEADERS, Allow: 'GET, HEAD' }); return res.end();
+      }
+      const found = await resolveFile(publicDir, url.pathname);
+      if (found) return sendFile(req, res, found, 200, createReadStreamImpl);
+      // WordPress serves pages with and without a trailing slash.
+      if (!url.pathname.endsWith('/') && !extname(url.pathname)) {
+        const dir = await resolveFile(publicDir, url.pathname + '/');
+        if (dir) {
+          const location = url.pathname.replace(/^\/+/, '/') + '/' + url.search;
+          res.writeHead(301, { ...SECURITY_HEADERS, Location: location });
+          return res.end();
+        }
+      }
+      const notFound = await resolveFile(publicDir, '/404.html');
+      if (!notFound) {
+        res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not Found');
+      }
+      return sendFile(req, res, notFound, 404, createReadStreamImpl);
+    } catch (e) {
+      console.error(e);
+      try {
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(500, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        }
+        if (!res.writableEnded && !res.destroyed) res.end('Internal Server Error');
+      } catch {
+        res.destroy();
+      }
+    }
+  });
 
-  // Spam is kept in submissions.jsonl but not emailed (if it couldn't be
-  // saved, it is emailed so nothing is lost). The sender sees the same
-  // thank-you either way, so spammers learn nothing.
-  if (verdict?.spam && saved) {
-    console.log('spam not emailed', JSON.stringify(record));
-    return json(res, 200, { success: true, data: fields });
+  if (sweepIntervalMs > 0) {
+    const timer = setInterval(() => rateLimiter.sweep(), sweepIntervalMs);
+    timer.unref();
+    server.on('close', () => clearInterval(timer));
   }
 
-  let emailed = false;
-  try { emailed = await sendEmail(fields, replyTo, verdict?.brief); } catch (e) { console.error(e.message); }
-  if (!emailed) console.log('contact submission', JSON.stringify(record));
-  if (!saved && !emailed) return fail('Connection issue while submitting the form. Check that you are connected to the Internet and try again.', 500);
-
-  json(res, 200, { success: true, data: fields });
+  return server;
 }
 
-const server = createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  try {
-    if (url.pathname === '/wp-admin/admin-ajax.php') {
-      if (req.method === 'POST' && url.searchParams.get('action') === 'grunion-contact-form') return await handleContact(req, res);
-      return json(res, 400, { success: false });
-    }
-    if (url.pathname === '/healthz') return json(res, 200, { ok: true });
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.writeHead(405, { Allow: 'GET, HEAD' }); return res.end();
-    }
-    const found = await resolveFile(url.pathname);
-    if (found) return sendFile(req, res, found);
-    // WordPress serves pages with and without a trailing slash.
-    if (!url.pathname.endsWith('/') && !extname(url.pathname)) {
-      const dir = await resolveFile(url.pathname + '/');
-      if (dir) { res.writeHead(301, { Location: url.pathname + '/' + url.search }); return res.end(); }
-    }
-    const notFound = await resolveFile('/404.html');
-    return sendFile(req, res, notFound, 404);
-  } catch (e) {
-    console.error(e);
-    if (!res.headersSent) { res.writeHead(500); }
-    res.end();
-  }
-});
-
-server.listen(PORT, () => console.log(`resohead listening on :${PORT}`));
+const isMain = process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const server = createAppServer();
+  server.listen(PORT, () => console.log(`resohead listening on :${PORT}`));
+}

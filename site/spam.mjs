@@ -10,7 +10,7 @@ const API_URL = 'https://api.typesafe.ai/v1/systemone';
 export const QUESTIONS = {
   selling: {
     type: 'noul',
-    instructions: 'Is the sender of `message` trying to sell Resohead a product or service?',
+    instructions: 'Is the sender trying to sell Resohead a product or service (consider `message`, `name`, and `email`)?',
     criteria: {
       true: 'The sender offers something for money, such as SEO, web design, marketing, followers, leads, loans, software or crypto.',
       false: 'The sender asks about, praises or wants to work with Resohead, or asks to buy Resohead\'s own music or services.',
@@ -18,7 +18,7 @@ export const QUESTIONS = {
   },
   about_resohead: {
     type: 'noul',
-    instructions: 'Does `message` refer to Resohead\'s music, recordings or work specifically?',
+    instructions: 'Does the submission (`message` or `name`) refer to Resohead\'s music, recordings or work specifically?',
     criteria: {
       true: 'It mentions a track, an album, a download, a gig, mixing, a collaboration or something else on the Resohead site.',
       false: 'The same text could be sent unchanged to any website.',
@@ -26,7 +26,7 @@ export const QUESTIONS = {
   },
   meaningless: {
     type: 'noul',
-    instructions: 'Is `message` meaningless, such as random characters or test text?',
+    instructions: 'Is the submission (`message`, or `name` if `message` is empty) meaningless, such as random characters or test text?',
     criteria: {
       true: 'Random letters, keyboard mashing, "test", or words that do not form a message.',
       false: 'A person could understand what the sender means, even if it is short or badly spelt.',
@@ -162,7 +162,7 @@ export function buildState(fields) {
 export async function checkSpam(fields, { apiKey = process.env.TYPESAFE_API_KEY, model = process.env.JEV_MODEL || 'jev-latest', fetchImpl = fetch } = {}) {
   if (!apiKey) return null;
   const state = buildState(fields);
-  if (!state.message) return null; // nothing to judge; let it through
+  if (!state.message && !state.name && !state.email) return null; // nothing to judge; let it through
   try {
     const r = await fetchImpl(API_URL, {
       method: 'POST',

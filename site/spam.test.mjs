@@ -71,3 +71,31 @@ test('missing brief answers still give a spam verdict, with no brief', async () 
   assert.equal(v.spam, false);
   assert.equal(v.brief, null);
 });
+
+test('blank message still runs spam check when other fields have content', async () => {
+  let sentBody;
+  const captureStub = async (_url, opts) => {
+    sentBody = JSON.parse(opts.body);
+    return stub({ selling: 0.96, about_resohead: 0.04, meaningless: 0.02 })();
+  };
+  const spamInName = [
+    { label: 'Your name', value: 'Buy 10,000 SEO backlinks today at spam.example' },
+    { label: 'Email', value: 'promo@spam.example' },
+    { label: 'Message', value: '' },
+  ];
+  const v = await checkSpam(spamInName, { apiKey: 'k', fetchImpl: captureStub });
+  assert.equal(v.spam, true);
+  assert.equal(v.why, 'sales pitch');
+  assert.equal(sentBody.state.name, 'Buy 10,000 SEO backlinks today at spam.example');
+  assert.equal(sentBody.state.message, '');
+});
+
+test('all-empty fields skip spam check', async () => {
+  let called = false;
+  const v = await checkSpam(
+    [{ label: 'Your name', value: '' }, { label: 'Email', value: '' }, { label: 'Message', value: '' }],
+    { apiKey: 'k', fetchImpl: async () => { called = true; throw new Error('should not call'); } },
+  );
+  assert.equal(v, null);
+  assert.equal(called, false);
+});
